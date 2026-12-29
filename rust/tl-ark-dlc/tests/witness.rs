@@ -281,3 +281,40 @@ fn witness_log_is_stored_newest_first() {
     );
     assert!(st.witness_logs("other").unwrap().is_empty());
 }
+
+#[test]
+fn sec_ark3_zero_price_and_zero_payment_bypasses_are_rejected() {
+    // 1. Price feed glitch returning price == 0 must NOT trigger Direction::Below liquidation
+    assert_eq!(
+        thr(Direction::Below, 50_000, price(0, 9_990)),
+        Err(Error::Rejected("invalid price observation"))
+    );
+    // Epoch-0 timestamp is rejected even when now <= max_age_secs
+    assert_eq!(
+        ThresholdWitness::new(
+            ThresholdConfig {
+                symbol: "BTC".into(),
+                threshold: 100,
+                direction: Direction::Below,
+                currency: "USD".into(),
+                max_age_secs: 300,
+            },
+            Prices(price(100, 0)),
+        )
+        .check(100),
+        Err(Error::Rejected("invalid price observation"))
+    );
+
+    // 2. PaymentWitness rejects 100% tolerance (10_000 bps)
+    let mut cfg = pay_cfg(10_000);
+    cfg.tolerance_bps = 10_000;
+    assert!(PaymentWitness::new(cfg, Chain(vec![])).is_err());
+
+    // 3. Zero-amount, empty-tx_hash, and future-dated transfers are ignored
+    let mut zero = transfer(0, "z");
+    zero.amount = 0;
+    let empty_hash = transfer(10_000, "");
+    let mut future_tx = transfer(10_000, "f");
+    future_tx.timestamp = 1_000 + MAX_FUTURE_SKEW_SECS + 1;
+    assert_eq!(pay(10_000, vec![zero, empty_hash, future_tx]), Ok(false));
+}

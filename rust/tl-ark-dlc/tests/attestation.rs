@@ -377,3 +377,39 @@ fn nonces_are_deterministic_per_event_and_distinct_across_events() {
         assert!(!seen.contains(r));
     }
 }
+
+#[test]
+fn sec_ark1_announcement_nonce_validity_uniqueness_and_attestation_maturity() {
+    let mut o = oracle("ark1");
+    let ann = o
+        .announce("num-evt", numeric_desc(false), MATURITY)
+        .unwrap();
+
+    // 1. Duplicate R points in an announcement are rejected by verify()
+    let mut dup_r = ann.clone();
+    dup_r.nonce_points[1] = dup_r.nonce_points[0];
+    assert!(matches!(dup_r.verify(), Err(Error::Duplicate(_))));
+
+    // 2. Off-curve (all-zero) R point in an announcement is rejected by verify()
+    let mut bad_r = ann.clone();
+    bad_r.nonce_points[0] = [0u8; 32];
+    assert!(matches!(bad_r.verify(), Err(Error::Malformed(_))));
+
+    // 3. Premature attestation_time < maturity_time is rejected by verify_attestation()
+    let mut att = o.attest_numeric("num-evt", 42, MATURITY).unwrap();
+    att.attestation_time = MATURITY - 1;
+    assert_eq!(verify_attestation(&ann, &att), Err(Error::NotMatured));
+
+    // 4. decompose_numeric enforces MAX_DIGITS bound even when called directly
+    let huge = NumericDescriptor {
+        base: 2,
+        num_digits: MAX_DIGITS + 1,
+        unit: "USD".into(),
+        precision: 0,
+        signed: false,
+    };
+    assert!(matches!(
+        decompose_numeric(1, &huge),
+        Err(Error::Malformed(_))
+    ));
+}

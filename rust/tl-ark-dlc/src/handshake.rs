@@ -26,6 +26,8 @@ use crate::util::{check_ident, from_hex, hex32, to_hex};
 
 /// Max registered templates.
 pub const MAX_TEMPLATES: usize = 1024;
+/// Max tracked deposits in a [`Bridge`].
+pub const MAX_DEPOSITS: usize = 100_000;
 /// Max leaves per template.
 pub const MAX_LEAVES: usize = 64;
 /// Max bytes of one leaf script.
@@ -161,8 +163,8 @@ pub fn validate_template(t: &ArkTemplate) -> Result<()> {
         if b.is_empty() || b.len() > MAX_SCRIPT_LEN {
             return Err(Error::TooLarge("leaf script"));
         }
-        if t.leaf_versions[i] & 1 != 0 {
-            return Err(Error::Malformed("odd leaf version"));
+        if t.leaf_versions[i] & 1 != 0 || t.leaf_versions[i] == 0x50 {
+            return Err(Error::Malformed("invalid leaf version"));
         }
         check_ident(&t.leaf_roles[i], 64, "leaf role")?;
         if t.leaf_roles[..i].contains(&t.leaf_roles[i]) {
@@ -531,6 +533,7 @@ pub struct Bridge {
     pub registry: TemplateRegistry,
     min_confirmations: u32,
     deposits: BTreeMap<(Txid, u32), DepositState>,
+    redeemed_by_tx: BTreeMap<Txid, u64>,
 }
 
 impl Bridge {
@@ -545,6 +548,7 @@ impl Bridge {
             registry,
             min_confirmations: min_confirmations.max(1),
             deposits: BTreeMap::new(),
+            redeemed_by_tx: BTreeMap::new(),
         }
     }
 
@@ -568,6 +572,9 @@ impl Bridge {
         vout: u32,
         expected: u64,
     ) -> Result<Commitment> {
+        if expected == 0 {
+            return Err(Error::Rejected("deposit amount must be positive"));
+        }
         let tx = chain
             .tx(txid)?
             .ok_or(Error::NotFound("deposit transaction"))?;
@@ -600,6 +607,9 @@ impl Bridge {
         if self.deposits.contains_key(&key) {
             return Err(Error::Duplicate("deposit already minted"));
         }
+        if self.deposits.len() >= MAX_DEPOSITS {
+            return Err(Error::Capacity("deposits"));
+        }
         let c = self.validate_deposit(chain, &m.deposit_txid, m.deposit_vout, m.value_sats)?;
         if c.template_id != m.template_id || c.asp_id != m.asp_id {
             return Err(Error::Rejected("deposit template mismatch"));
@@ -616,6 +626,11 @@ impl Bridge {
     }
 
     fn redeem<C: ChainView>(&mut self, chain: &C, r: RedeemRequest) -> Result<Outcome> {
+        if r.redeem_txid == r.deposit_txid {
+            return Err(Error::Rejected(
+                "exit transaction cannot be the deposit transaction",
+            ));
+        }
         let key = (r.deposit_txid, r.deposit_vout);
         let (template_id, asp_id, amount) = match self.deposits.get(&key) {
             Some(DepositState::Minted {
@@ -640,9 +655,18 @@ impl Bridge {
         if exit.template_id != template_id || exit.asp_id != asp_id {
             return Err(Error::Rejected("exit template mismatch"));
         }
-        if exit.released_value_sats.saturating_add(FEE_TOLERANCE_SATS) < r.burn_amount_sats {
+        let prev_burned = self
+            .redeemed_by_tx
+            .get(&r.redeem_txid)
+            .copied()
+            .unwrap_or(0);
+        let cumulative_burned = prev_burned
+            .checked_add(r.burn_amount_sats)
+            .ok_or(Error::Overflow)?;
+        if exit.released_value_sats.saturating_add(FEE_TOLERANCE_SATS) < cumulative_burned {
             return Err(Error::Rejected("released value less than burn amount"));
         }
+        self.redeemed_by_tx.insert(r.redeem_txid, cumulative_burned);
         self.deposits.insert(
             key,
             DepositState::Burned {
@@ -662,6 +686,11 @@ impl Bridge {
         deposit_txid: &Txid,
         deposit_vout: u32,
     ) -> Result<ExitValidation> {
+        if spending_txid == deposit_txid {
+            return Err(Error::Rejected(
+                "exit transaction cannot be the deposit transaction",
+            ));
+        }
         let spend = chain
             .tx(spending_txid)?
             .ok_or(Error::NotFound("spending transaction"))?;
@@ -689,12 +718,18 @@ impl Bridge {
         }
         let control = &witness[witness.len() - 1];
         let leaf = &witness[witness.len() - 2];
+        if leaf.is_empty() || leaf.len() > MAX_SCRIPT_LEN {
+            return Err(Error::TooLarge("leaf script"));
+        }
 
         // The prevout, not the witness, decides which template this is.
         let deposit_tx = chain
             .tx(deposit_txid)?
             .ok_or(Error::NotFound("deposit transaction"))?;
         check_tx_bounds(&deposit_tx)?;
+        if deposit_tx.confirmations < self.min_confirmations {
+            return Err(Error::Rejected("insufficient confirmations"));
+        }
         let prevout = deposit_tx
             .outputs
             .get(deposit_vout as usize)

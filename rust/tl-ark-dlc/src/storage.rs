@@ -275,6 +275,12 @@ impl Store for MemoryStore {
         if self.announcements.len() >= MAX_RECORDS {
             return Err(Error::Capacity("announcements"));
         }
+        if a.nonce_points.len() != a.descriptor.nonces_needed() {
+            return Err(Error::Malformed("announcement nonce count"));
+        }
+        if a.digest()? != rec.announcement_hash {
+            return Err(Error::Rejected("announcement digest mismatch"));
+        }
         if self.announcements.contains_key(&a.event_id) {
             return Err(Error::Duplicate("event id"));
         }
@@ -315,6 +321,9 @@ impl Store for MemoryStore {
         self.check(token)?;
         if self.fail_begin_use {
             return Err(Error::Storage("begin_use not persisted"));
+        }
+        if uses.is_empty() {
+            return Err(Error::Malformed("empty nonce use batch"));
         }
         // Phase 1: validate everything, mutate nothing.
         let mut idxs = BTreeSet::new();
@@ -361,6 +370,9 @@ impl Store for MemoryStore {
             .announcements
             .get_mut(&rec.event_id)
             .ok_or(Error::NotFound("announcement"))?;
+        if ann.announcement.oracle_pubkey != rec.oracle_pubkey {
+            return Err(Error::Rejected("attestation oracle key mismatch"));
+        }
         if ann.attestation_id.is_some() {
             return Err(Error::Duplicate("event already attested"));
         }
