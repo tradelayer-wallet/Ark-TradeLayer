@@ -590,3 +590,102 @@ fn witness_program_decoder_bounds() {
     v1.push(0);
     assert!(decode_witness_program(&v1).is_err());
 }
+
+#[test]
+fn sec_ark2_multi_deposit_exit_cannot_double_count_released_value() {
+    let mut w = world();
+    // Add a second 100_000-sat deposit output on the same deposit tx (vout 1)
+    w.chain
+        .txs
+        .get_mut(&txid(1))
+        .unwrap()
+        .outputs
+        .push(TxOutView {
+            value_sats: 100_000,
+            script_pubkey: spk(&w.tree),
+        });
+    w.bridge
+        .handle(&w.chain, Message::WrapMint(mint_req(&w)))
+        .unwrap();
+    let mut m1 = mint_req(&w);
+    m1.deposit_vout = 1;
+    w.bridge.handle(&w.chain, Message::WrapMint(m1)).unwrap();
+
+    // One exit tx spends BOTH deposits (200_000 sats total) but outputs only 100_000 sats
+    let wit = user_exit_witness(&w);
+    w.chain.txs.insert(
+        txid(2),
+        TxView {
+            confirmations: 6,
+            inputs: vec![
+                TxInView {
+                    prev_txid: txid(1),
+                    prev_vout: 0,
+                    witness: wit.clone(),
+                },
+                TxInView {
+                    prev_txid: txid(1),
+                    prev_vout: 1,
+                    witness: wit,
+                },
+            ],
+            outputs: vec![TxOutView {
+                value_sats: 100_000,
+                script_pubkey: vec![0x51],
+            }],
+        },
+    );
+    // First redeem succeeds (100_000 <= 100_000 + 10_000)
+    w.bridge
+        .handle(&w.chain, Message::Redeem(redeem_req()))
+        .unwrap();
+    // Second redeem reusing the same 100_000 output for 200_000 cumulative burn MUST FAIL
+    let mut r1 = redeem_req();
+    r1.deposit_vout = 1;
+    assert_eq!(
+        w.bridge.handle(&w.chain, Message::Redeem(r1)),
+        Err(Error::Rejected("released value less than burn amount"))
+    );
+}
+
+#[test]
+fn sec_ark2_zero_deposit_self_spend_annex_leaf_version_and_unconfirmed_deposit_exit_rejected() {
+    let mut w = world();
+    // 1. Leaf version 0x50 (BIP-341 annex prefix) is rejected
+    let mut bad_tpl = template(&w.tree);
+    bad_tpl.leaf_versions[0] = 0x50;
+    assert!(validate_template(&bad_tpl).is_err());
+
+    // 2. Zero-value deposit output is rejected on WrapMint
+    w.chain
+        .txs
+        .get_mut(&txid(1))
+        .unwrap()
+        .outputs
+        .push(TxOutView {
+            value_sats: 0,
+            script_pubkey: spk(&w.tree),
+        });
+    let mut zero_m = mint_req(&w);
+    zero_m.deposit_vout = 1;
+    zero_m.value_sats = 0;
+    assert_eq!(
+        w.bridge.handle(&w.chain, Message::WrapMint(zero_m)),
+        Err(Error::Rejected("deposit amount must be positive"))
+    );
+
+    // 3. Self-spending txid == deposit_txid is rejected
+    assert!(w
+        .bridge
+        .validate_exit(&w.chain, &txid(1), &txid(1), 0)
+        .is_err());
+
+    // 4. Direct validate_exit rejects an unconfirmed deposit transaction
+    let wit = user_exit_witness(&w);
+    add_exit(&mut w.chain, wit, 100_000, 6);
+    w.chain.txs.get_mut(&txid(1)).unwrap().confirmations = 0;
+    assert_eq!(
+        w.bridge.validate_exit(&w.chain, &txid(2), &txid(1), 0),
+        Err(Error::Rejected("insufficient confirmations"))
+    );
+}

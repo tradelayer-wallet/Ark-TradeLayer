@@ -191,8 +191,20 @@ impl CollateralizedTerms {
         if self.collateral < min_contract_value {
             return Err(Error::Rejected("collateral below minimum contract value"));
         }
+        if self.lender == [0u8; 32]
+            || self.borrower == [0u8; 32]
+            || self.server == [0u8; 32]
+            || self.oracle == [0u8; 32]
+        {
+            return Err(Error::Malformed("zero public key"));
+        }
         if self.lender == self.borrower {
             return Err(Error::Rejected("lender and borrower must differ"));
+        }
+        if self.oracle == self.lender || self.oracle == self.borrower {
+            return Err(Error::Rejected(
+                "oracle must be independent of loan parties",
+            ));
         }
         if self.maturity == 0 || self.exit_delay == 0 || self.exit_delay > 65_535 {
             return Err(Error::Rejected("bad maturity or exit delay"));
@@ -278,6 +290,9 @@ impl Loan {
 
     /// `Pending -> Active` once the VTXO is funded.
     pub fn fund(&mut self, funding: Funding) -> Result<()> {
+        if funding.txid == [0u8; 32] {
+            return Err(Error::Malformed("zero funding txid"));
+        }
         if self.funding.is_some() {
             return Err(Error::Duplicate("loan already funded"));
         }

@@ -265,3 +265,53 @@ fn rpc_and_ethereum_sections() {
         "empty entry"
     ));
 }
+
+#[test]
+fn sec_ark4_mainnet_strict_defaults_whitespace_keys_and_crlf_origins_rejected() {
+    // NETWORK=mainnet with ORACLE_MODE=development must still fail closed on default key/CORS/server key/redis pw
+    let e = errors(&[
+        ("NETWORK", "mainnet"),
+        ("KEY_PROVIDER", "gcp"),
+        ("CLOUD_PROJECT_ID", "proj"),
+    ]);
+    assert!(has(&e, "API_AUTH_KEY is required"));
+    assert!(has(&e, "CORS_ORIGINS is required"));
+    assert!(has(&e, "VTXO_SERVER_PUBKEY is required"));
+    assert!(has(&e, "REDIS_PASSWORD is required"));
+
+    // Whitespace-only or padded default API_AUTH_KEY and CRLF control chars rejected
+    let mut p = prod();
+    p.retain(|(k, _)| *k != "API_AUTH_KEY");
+    p.push(("API_AUTH_KEY", "                "));
+    assert!(has(&errors(&p), "at least 16"));
+
+    let mut p = prod();
+    p.retain(|(k, _)| *k != "API_AUTH_KEY");
+    p.push(("API_AUTH_KEY", "dev-key-insecure "));
+    assert!(has(&errors(&p), "non-default key"));
+
+    let mut p = prod();
+    p.retain(|(k, _)| *k != "API_AUTH_KEY");
+    p.push(("API_AUTH_KEY", "0123456789abcdef\r\nX: 1"));
+    assert!(has(&errors(&p), "control characters"));
+
+    // Bare scheme or CRLF-injected CORS origin and RPC URL rejected
+    let mut p = prod();
+    p.retain(|(k, _)| *k != "CORS_ORIGINS");
+    p.push(("CORS_ORIGINS", "https://"));
+    assert!(has(&errors(&p), "CORS origin"));
+
+    let mut p = prod();
+    p.retain(|(k, _)| *k != "CORS_ORIGINS");
+    p.push(("CORS_ORIGINS", "https://app.example\r\nX-Evil: 1"));
+    assert!(has(&errors(&p), "CORS origin"));
+
+    assert!(has(
+        &errors(&[("BITCOIN_RPC_URL", "https://")]),
+        "BITCOIN_RPC_URL"
+    ));
+    assert!(has(
+        &errors(&[("MONGODB_URI", "mongodb://localhost\r\n")]),
+        "MONGODB_URI"
+    ));
+}

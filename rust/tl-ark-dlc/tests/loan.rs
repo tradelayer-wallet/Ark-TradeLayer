@@ -304,3 +304,30 @@ fn store_cas_follows_the_edges() {
         .cas_loan_status("missing", LoanStatus::Pending, LoanStatus::Active)
         .is_err());
 }
+
+#[test]
+fn sec_ark5_oracle_independence_and_zero_keys_or_txid_rejected() {
+    let mut t = terms([5u8; 32]);
+    t.oracle = t.lender;
+    assert!(Loan::new(t, 10_000).is_err());
+
+    let mut t = terms([5u8; 32]);
+    t.oracle = t.borrower;
+    assert!(Loan::new(t, 10_000).is_err());
+
+    let mut t = terms([0u8; 32]);
+    assert!(Loan::new(t.clone(), 10_000).is_err());
+    t.oracle = [5u8; 32];
+    t.server = [0u8; 32];
+    assert!(Loan::new(t, 10_000).is_err());
+
+    let f = fixture("ark5");
+    let mut l = Loan::new(terms(f.oracle.public_key()), 10_000).unwrap();
+    assert_eq!(
+        l.fund(Funding {
+            txid: [0u8; 32],
+            vout: 0,
+        }),
+        Err(Error::Malformed("zero funding txid"))
+    );
+}

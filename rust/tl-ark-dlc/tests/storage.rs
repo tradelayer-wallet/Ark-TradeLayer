@@ -147,3 +147,39 @@ fn many_events_exercise_both_nonce_parities() {
         verify_attestation(&ann, &att).unwrap();
     }
 }
+
+#[test]
+fn sec_ark6_store_enforces_announcement_digest_non_empty_uses_and_oracle_match() {
+    let (mut o, tok) = setup();
+    // Empty begin_use batch is rejected
+    assert_eq!(
+        o.store_mut().begin_use(&tok, "n", &[]),
+        Err(Error::Malformed("empty nonce use batch"))
+    );
+
+    // Mismatched oracle_pubkey on record_attestation is rejected
+    let mut bad_att = AttestationRecord {
+        attestation_id: "att:n".into(),
+        event_id: "n".into(),
+        oracle_pubkey: [0x99; 32],
+        outcomes: vec![],
+        signatures: vec![],
+        attestation_time: 10,
+        verified: false,
+    };
+    assert_eq!(
+        o.store_mut().record_attestation(&tok, bad_att.clone()),
+        Err(Error::Rejected("attestation oracle key mismatch"))
+    );
+    bad_att.oracle_pubkey = o.public_key();
+    o.store_mut().record_attestation(&tok, bad_att).unwrap();
+
+    // Tampered announcement_hash on reserve_announcement is rejected
+    let mut rec = o.store().get_announcement("n").unwrap().unwrap();
+    rec.announcement.event_id = "n2".into();
+    rec.announcement_hash[0] ^= 1;
+    assert_eq!(
+        o.store_mut().reserve_announcement(&tok, rec),
+        Err(Error::Rejected("announcement digest mismatch"))
+    );
+}

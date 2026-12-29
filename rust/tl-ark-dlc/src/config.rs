@@ -18,14 +18,25 @@ use crate::util::{from_hex, hex32};
 /// Published development API key that must never reach staging/production.
 pub const DEV_API_KEY: &str = "dev-key-insecure";
 
-/// A string that does not print itself.
+/// A string that does not print itself and zeroizes its bytes on drop.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
+pub struct Secret(Vec<u8>);
 
 impl Secret {
+    fn from_string(s: String) -> Self {
+        Secret(s.into_bytes())
+    }
+
     /// Reveal the value (explicit at call sites).
     pub fn expose(&self) -> &str {
-        &self.0
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        let _ = std::hint::black_box(&self.0);
     }
 }
 
@@ -273,6 +284,16 @@ fn list(s: &str) -> Vec<String> {
     s.split(',').map(|x| x.trim().to_string()).collect()
 }
 
+fn has_clean_url_host(url: &str, schemes: &[&str]) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    schemes.iter().any(|scheme| {
+        url.strip_prefix(scheme)
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+    })
+}
+
 fn parse_server_key(s: &str) -> Option<[u8; 32]> {
     if s.len() == 64 {
         let b = hex32(s).ok()?;
@@ -316,6 +337,7 @@ impl Config {
             }
         };
         let dev = mode == OracleMode::Development;
+        let strict = !dev || network == NetworkType::Mainnet;
 
         // keys
         let provider = match p.get("KEY_PROVIDER") {
@@ -333,7 +355,9 @@ impl Config {
                 KeyProviderKind::Mock
             }
         };
-        let mnemonic = p.nonempty("MNEMONIC").map(|s| Secret(s.to_string()));
+        let mnemonic = p
+            .nonempty("MNEMONIC")
+            .map(|s| Secret::from_string(s.to_string()));
         let project_id = p.nonempty("CLOUD_PROJECT_ID").map(str::to_string);
         let secret_id = p
             .nonempty("CLOUD_SECRET_ID")
@@ -341,7 +365,7 @@ impl Config {
             .to_string();
         match provider {
             KeyProviderKind::Mock => {
-                if !dev || network == NetworkType::Mainnet {
+                if strict {
                     p.err("mock key provider is only allowed in development off mainnet".into());
                 }
             }
@@ -364,7 +388,7 @@ impl Config {
 
         // database
         let uri = p.get("MONGODB_URI").unwrap_or("mongodb://localhost:27017");
-        if !(uri.starts_with("mongodb://") || uri.starts_with("mongodb+srv://")) {
+        if !has_clean_url_host(uri, &["mongodb://", "mongodb+srv://"]) {
             p.err("MONGODB_URI must start with mongodb:// or mongodb+srv://".into());
         }
         let db_name = p
@@ -377,9 +401,12 @@ impl Config {
         let host = p.nonempty("REDIS_HOST").unwrap_or("127.0.0.1").to_string();
         let port = p.num("REDIS_PORT", 6379, 1, 65_535) as u16;
         let db = p.num("REDIS_DB", 0, 0, 255) as u8;
-        let redis_pw = p.nonempty("REDIS_PASSWORD").map(|s| Secret(s.to_string()));
-        if mode == OracleMode::Production && redis_pw.is_none() {
-            p.err("REDIS_PASSWORD is required in production".into());
+        let redis_pw = p
+            .nonempty("REDIS_PASSWORD")
+            .map(|s| Secret::from_string(s.to_string()));
+        if (mode == OracleMode::Production || network == NetworkType::Mainnet) && redis_pw.is_none()
+        {
+            p.err("REDIS_PASSWORD is required in production or on mainnet".into());
         }
 
         // data sources
@@ -417,13 +444,13 @@ impl Config {
         let bitcoin_rpc = match p.get("BITCOIN_RPC_URL") {
             None => None,
             Some(url) => {
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                if !has_clean_url_host(url, &["http://", "https://"]) {
                     p.err("BITCOIN_RPC_URL must be http(s)".into());
                 }
                 let user = p.nonempty("BITCOIN_RPC_USER").map(str::to_string);
                 let pw = p
                     .nonempty("BITCOIN_RPC_PASSWORD")
-                    .map(|s| Secret(s.to_string()));
+                    .map(|s| Secret::from_string(s.to_string()));
                 if user.is_some() != pw.is_some() {
                     p.err("BITCOIN_RPC_USER and BITCOIN_RPC_PASSWORD must be set together".into());
                 }
@@ -443,31 +470,37 @@ impl Config {
         }
         let auth_key = match p.nonempty("API_AUTH_KEY") {
             Some(k) => k.to_string(),
-            None if dev => DEV_API_KEY.to_string(),
+            None if !strict => DEV_API_KEY.to_string(),
             None => {
-                p.err("API_AUTH_KEY is required outside development".into());
+                p.err("API_AUTH_KEY is required outside development or on mainnet".into());
                 String::new()
             }
         };
-        if !dev && (auth_key == DEV_API_KEY || (auth_key.len() < 16 && !auth_key.is_empty())) {
+        if auth_key.chars().any(|c| c.is_control()) {
+            p.err("API_AUTH_KEY must not contain control characters".into());
+        }
+        if strict
+            && (auth_key.trim() == DEV_API_KEY
+                || (auth_key.trim().len() < 16 && !auth_key.is_empty()))
+        {
             p.err("API_AUTH_KEY must be a non-default key of at least 16 characters outside development".into());
         }
         let cors_enabled = p.boolean("CORS_ENABLED", true);
         let cors_origins = match p.get("CORS_ORIGINS") {
-            None if dev => vec!["*".to_string()],
+            None if !strict => vec!["*".to_string()],
             None => Vec::new(),
             Some(s) => list(s),
         };
         if cors_enabled {
-            if cors_origins.is_empty() && !dev {
+            if cors_origins.is_empty() && strict {
                 p.err("CORS_ORIGINS is required outside development when CORS is enabled".into());
             }
             for o in &cors_origins {
-                let ok = o == "*" || o.starts_with("http://") || o.starts_with("https://");
+                let ok = o == "*" || has_clean_url_host(o, &["http://", "https://"]);
                 if !ok {
                     p.err(format!("CORS origin {o:?} must be * or an http(s) origin"));
                 }
-                if o == "*" && !dev {
+                if o == "*" && strict {
                     p.err("wildcard CORS origin is not allowed outside development".into());
                 }
             }
@@ -497,7 +530,7 @@ impl Config {
         let min_contract_value = p.num("MIN_CONTRACT_VALUE", 10_000, 546, 2_100_000_000_000_000);
         let server_pubkey = match p.get("VTXO_SERVER_PUBKEY") {
             None | Some("") => {
-                if !dev {
+                if strict {
                     p.err("VTXO_SERVER_PUBKEY is required outside development".into());
                 }
                 None
@@ -524,7 +557,7 @@ impl Config {
                 secret_id,
             },
             database: DatabaseConfig {
-                uri: Secret(uri.to_string()),
+                uri: Secret::from_string(uri.to_string()),
                 name: db_name,
                 pool_size,
             },
@@ -540,7 +573,7 @@ impl Config {
             api: ApiConfig {
                 public_port,
                 internal_port,
-                auth_key: Secret(auth_key),
+                auth_key: Secret::from_string(auth_key),
                 cors_enabled,
                 cors_origins,
             },

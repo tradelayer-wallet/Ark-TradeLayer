@@ -19,6 +19,8 @@
 //! every produced signature is re-verified with the library's BIP-340 verifier before it is
 //! returned. Keys are synthetic/test keys only.
 
+use std::collections::BTreeSet;
+
 use bitcoin::secp256k1::{
     schnorr, Keypair, Message, Parity, PublicKey, Scalar, Secp256k1, SecretKey, XOnlyPublicKey,
 };
@@ -218,6 +220,9 @@ pub fn decompose_numeric(value: i64, n: &NumericDescriptor) -> Result<Vec<String
     if !(2..=36).contains(&n.base) {
         return Err(Error::Malformed("numeric base"));
     }
+    if n.num_digits == 0 || n.num_digits > MAX_DIGITS {
+        return Err(Error::Malformed("numeric digit count"));
+    }
     if !n.signed && value < 0 {
         return Err(Error::Rejected("negative value for unsigned event"));
     }
@@ -285,6 +290,13 @@ impl Announcement {
         self.descriptor.validate()?;
         if self.nonce_points.len() != self.descriptor.nonces_needed() {
             return Err(Error::Malformed("announcement nonce count"));
+        }
+        let mut seen_r = BTreeSet::new();
+        for r in &self.nonce_points {
+            XOnlyPublicKey::from_slice(r).map_err(|_| Error::Malformed("announced nonce point"))?;
+            if !seen_r.insert(*r) {
+                return Err(Error::Duplicate("announcement nonce point"));
+            }
         }
         let secp = Secp256k1::verification_only();
         let pk = XOnlyPublicKey::from_slice(&self.oracle_pubkey)
@@ -377,6 +389,9 @@ pub fn verify_attestation(ann: &Announcement, att: &Attestation) -> Result<Verif
             "attestation is for a different event or oracle",
         ));
     }
+    if att.attestation_time < ann.maturity_time {
+        return Err(Error::NotMatured);
+    }
     ann.descriptor.check_outcomes(&att.outcomes)?;
     if att.signatures.len() != att.outcomes.len() || att.signatures.len() != ann.nonce_points.len()
     {
@@ -421,15 +436,24 @@ pub struct Oracle<S: Store> {
     token: WriterToken,
 }
 
+impl<S: Store> Drop for Oracle<S> {
+    fn drop(&mut self) {
+        self.sk.non_secure_erase();
+    }
+}
+
 fn crypto<E>(m: &'static str) -> impl FnOnce(E) -> Error {
     move |_| Error::Crypto(m)
 }
 
 impl<S: Store> Oracle<S> {
     /// Create an oracle and become the single writer of `store`.
-    pub fn new(mut store: S, secret: [u8; 32], writer_id: &str) -> Result<Self> {
+    pub fn new(mut store: S, mut secret: [u8; 32], writer_id: &str) -> Result<Self> {
         let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&secret).map_err(crypto("secret key"))?;
+        let sk_res = SecretKey::from_slice(&secret).map_err(crypto("secret key"));
+        secret.fill(0);
+        let _ = std::hint::black_box(&secret);
+        let sk = sk_res?;
         let pk = Keypair::from_secret_key(&secp, &sk)
             .x_only_public_key()
             .0
@@ -460,21 +484,32 @@ impl<S: Store> Oracle<S> {
     }
 
     fn nonce(&self, event_id: &str, index: u32) -> Result<(SecretKey, [u8; 32])> {
+        let mut sk_bytes = self.sk.secret_bytes();
         let mut e = Enc::new();
-        e.fixed32(&self.sk.secret_bytes());
+        e.fixed32(&sk_bytes);
+        sk_bytes.fill(0);
+        let _ = std::hint::black_box(&sk_bytes);
         e.lp(event_id.as_bytes())?;
         e.u32(index);
-        let h = tagged_hash(DOMAIN_NONCE, &e.finish());
-        let k = SecretKey::from_slice(&h).map_err(crypto("nonce out of range"))?;
+        let mut preimage = e.finish();
+        let mut h = tagged_hash(DOMAIN_NONCE, &preimage);
+        preimage.fill(0);
+        let _ = std::hint::black_box(&preimage);
+        let k_res = SecretKey::from_slice(&h).map_err(crypto("nonce out of range"));
+        h.fill(0);
+        let _ = std::hint::black_box(&h);
+        let mut k = k_res?;
         let (rx, parity) = PublicKey::from_secret_key(&self.secp, &k).x_only_public_key();
-        let k = if parity == Parity::Odd { k.negate() } else { k };
+        if parity == Parity::Odd {
+            k = k.negate();
+        }
         Ok((k, rx.serialize()))
     }
 
     /// `s = k + e*d` with BIP-340 parity normalisation; returns `R || s`.
     fn sign_with_nonce(&self, k: &SecretKey, r: &[u8; 32], digest: &[u8; 32]) -> Result<[u8; 64]> {
         let (px, parity) = PublicKey::from_secret_key(&self.secp, &self.sk).x_only_public_key();
-        let d = if parity == Parity::Odd {
+        let mut d = if parity == Parity::Odd {
             self.sk.negate()
         } else {
             self.sk
@@ -485,15 +520,18 @@ impl<S: Store> Oracle<S> {
         c.extend_from_slice(digest);
         let e = Scalar::from_be_bytes(tagged_hash("BIP0340/challenge", &c))
             .map_err(crypto("challenge out of range"))?;
-        let ed = d
-            .mul_tweak(&e)
-            .map_err(crypto("challenge multiplication"))?;
-        let s = k
+        let ed_res = d.mul_tweak(&e).map_err(crypto("challenge multiplication"));
+        d.non_secure_erase();
+        let mut ed = ed_res?;
+        let s_res = k
             .add_tweak(&Scalar::from(ed))
-            .map_err(crypto("response addition"))?;
+            .map_err(crypto("response addition"));
+        ed.non_secure_erase();
+        let mut s = s_res?;
         let mut sig = [0u8; 64];
         sig[..32].copy_from_slice(r);
         sig[32..].copy_from_slice(&s.secret_bytes());
+        s.non_secure_erase();
         Ok(sig)
     }
 
@@ -509,7 +547,9 @@ impl<S: Store> Oracle<S> {
         let n = descriptor.nonces_needed();
         let mut nonce_points = Vec::with_capacity(n);
         for i in 0..n {
-            let (_, r) = self.nonce(event_id, u32::try_from(i).map_err(|_| Error::Overflow)?)?;
+            let (mut k, r) =
+                self.nonce(event_id, u32::try_from(i).map_err(|_| Error::Overflow)?)?;
+            k.non_secure_erase();
             nonce_points.push(r);
         }
         let mut ann = Announcement {
@@ -560,11 +600,23 @@ impl<S: Store> Oracle<S> {
             });
         }
         let ann = rec.announcement;
+        if ann.oracle_pubkey != self.pk || ann.event_id != event_id {
+            return Err(Error::Rejected(
+                "stored announcement does not match oracle or event",
+            ));
+        }
+        ann.verify()?;
+        let ann_digest = ann.digest()?;
+        if ann_digest != rec.announcement_hash {
+            return Err(Error::Rejected("stored announcement digest mismatch"));
+        }
         if now < ann.maturity_time {
             return Err(Error::NotMatured);
         }
         ann.descriptor.check_outcomes(&outcomes)?;
-        let ann_digest = rec.announcement_hash;
+        if ann.nonce_points.len() != outcomes.len() {
+            return Err(Error::Malformed("announcement nonce count"));
+        }
         let mut uses = Vec::with_capacity(outcomes.len());
         for (i, o) in outcomes.iter().enumerate() {
             let index = u32::try_from(i).map_err(|_| Error::Overflow)?;
@@ -576,11 +628,14 @@ impl<S: Store> Oracle<S> {
         self.store.begin_use(&self.token, event_id, &uses)?;
         let mut signatures = Vec::with_capacity(uses.len());
         for u in &uses {
-            let (k, r) = self.nonce(event_id, u.index)?;
+            let (mut k, r) = self.nonce(event_id, u.index)?;
             if r != u.r {
+                k.non_secure_erase();
                 return Err(Error::RBindingMismatch { index: u.index });
             }
-            signatures.push(self.sign_with_nonce(&k, &r, &u.digest)?);
+            let sig_res = self.sign_with_nonce(&k, &r, &u.digest);
+            k.non_secure_erase();
+            signatures.push(sig_res?);
         }
         let att = Attestation {
             event_id: event_id.to_string(),

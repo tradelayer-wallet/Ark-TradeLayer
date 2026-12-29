@@ -120,8 +120,8 @@ impl<C: BlockchainClient> PaymentWitness<C> {
         if cfg.expected_amount == 0 {
             return Err(Error::Rejected("expected amount must be positive"));
         }
-        if cfg.tolerance_bps > 10_000 {
-            return Err(Error::Rejected("tolerance above 100%"));
+        if cfg.tolerance_bps >= 10_000 {
+            return Err(Error::Rejected("tolerance must be below 100%"));
         }
         if cfg.recipient.is_empty() {
             return Err(Error::Rejected("recipient required"));
@@ -143,7 +143,12 @@ impl<C: BlockchainClient> Witness for PaymentWitness<C> {
         let mut total: u64 = 0;
         let mut matching = false;
         for t in &transfers {
-            if t.to != c.recipient || t.block_number < c.from_block {
+            if t.to != c.recipient
+                || t.block_number < c.from_block
+                || t.amount == 0
+                || t.tx_hash.is_empty()
+                || t.timestamp > now.saturating_add(MAX_FUTURE_SKEW_SECS)
+            {
                 continue;
             }
             if !seen.insert(t.tx_hash.clone()) {
@@ -243,9 +248,15 @@ impl<P: PriceClient> ThresholdWitness<P> {
 impl<P: PriceClient> Witness for ThresholdWitness<P> {
     fn check(&self, now: u64) -> Result<WitnessResult> {
         let c = &self.cfg;
+        if c.symbol.is_empty() || c.currency.is_empty() || c.threshold == 0 {
+            return Err(Error::Rejected("invalid threshold witness config"));
+        }
         let p = self.client.price(&c.symbol, &c.currency)?;
         if p.symbol != c.symbol || p.currency != c.currency {
             return Err(Error::Rejected("price data for a different pair"));
+        }
+        if p.price == 0 || p.timestamp == 0 || p.source.is_empty() {
+            return Err(Error::Rejected("invalid price observation"));
         }
         if p.timestamp > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
             return Err(Error::Rejected("price data from the future"));
